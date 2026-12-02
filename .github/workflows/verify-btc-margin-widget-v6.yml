@@ -1,0 +1,45 @@
+name: Verify BTC Margin Widget v5 to v6 upgrade
+
+on:
+  push:
+    branches: [build-btc-margin-widget-v6-20261202]
+    paths:
+      - '.github/workflows/verify-btc-margin-widget-v6.yml'
+      - 'tmp-btc-margin-widget-v6/verify_upgrade.py'
+  workflow_dispatch:
+
+jobs:
+  verify-upgrade:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download previous signed v5 APK
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 43648743381
+          name: BTC-Margin-Widget-v5-1x1-Signed-APK
+          path: v5-apk
+      - name: Download signed v6 APK
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46846210210
+          name: BTC-Margin-Widget-v6-1x1-Signed-APK
+          path: v6-apk
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Verify upgrade and settings on Android
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: python3 tmp-btc-margin-widget-v6/verify_upgrade.py

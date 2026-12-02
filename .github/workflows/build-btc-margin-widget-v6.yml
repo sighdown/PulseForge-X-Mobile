@@ -3,6 +3,9 @@ name: Build BTC Margin Widget v6 APK
 on:
   push:
     branches: [build-btc-margin-widget-v6-20261202]
+    paths-ignore:
+      - '.github/workflows/verify-btc-margin-widget-v6.yml'
+      - 'tmp-btc-margin-widget-v6/verify_upgrade.py'
   workflow_dispatch:
 
 jobs:
@@ -31,7 +34,7 @@ jobs:
           STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
-          set -eu
+          set -euo pipefail
           tools="$ANDROID_HOME/build-tools/36.0.0"
           keystore="$(mktemp)"
           trap 'rm -f "$keystore"' EXIT

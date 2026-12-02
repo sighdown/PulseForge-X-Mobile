@@ -1,0 +1,92 @@
+import hashlib
+from pathlib import Path
+import re
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+
+PACKAGE = 'com.lactoone.marginwidget'
+ACTIVITY = PACKAGE + '/.SettingsActivity'
+PREFS = '/data/user/0/' + PACKAGE + '/shared_prefs/secure_api.xml'
+KEY = 'v5upgradeverificationkey'
+SECRET = 'v5upgradeverificationsecret'
+
+
+def adb(*args):
+    return subprocess.check_output(['adb', *args], text=True).strip()
+
+
+def wait_for(predicate, seconds=30):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            result = predicate()
+            if result:
+                return result
+        except (subprocess.CalledProcessError, ET.ParseError):
+            pass
+        time.sleep(0.5)
+    raise AssertionError(f'Timed out waiting for {predicate}')
+
+
+def ui():
+    adb('shell', 'uiautomator', 'dump', '/data/local/tmp/widget-window.xml')
+    return ET.fromstring(adb('exec-out', 'cat', '/data/local/tmp/widget-window.xml'))
+
+
+def find_text(text):
+    return next((node for node in ui().iter('node') if node.get('text') == text), None)
+
+
+def tap(node):
+    x, y, right, bottom = map(int, re.findall(r'\d+', node.get('bounds')))
+    adb('shell', 'input', 'tap', str((x + right) // 2), str((y + bottom) // 2))
+
+
+def fields():
+    return [node for node in ui().iter('node') if node.get('class') == 'android.widget.EditText']
+
+
+def start_settings():
+    result = adb('shell', 'am', 'start', '-W', '-n', ACTIVITY)
+    assert 'Status: ok' in result, result
+
+
+def credential_digest():
+    result = adb('shell', 'sha256sum', PREFS)
+    return result.split()[0] if re.match(r'^[0-9a-f]{64}\s', result) else None
+
+
+assert hashlib.sha256(Path('v5-apk/BTC-Margin-Widget-v5-1x1.apk').read_bytes()).hexdigest() == 'af5194ab365df2d507c5ce26dff19eba002c0ac183c66dd097f76004572a9658'
+adb('root')
+adb('wait-for-device')
+adb('shell', 'svc', 'wifi', 'disable')
+adb('shell', 'svc', 'data', 'disable')
+assert adb('install', 'v5-apk/BTC-Margin-Widget-v5-1x1.apk') == 'Success'
+adb('shell', 'pm', 'grant', PACKAGE, 'android.permission.POST_NOTIFICATIONS')
+start_settings()
+tap(wait_for(lambda: fields())[0])
+adb('shell', 'input', 'text', KEY)
+tap(wait_for(lambda: fields())[1])
+adb('shell', 'input', 'text', SECRET)
+tap(wait_for(lambda: find_text('저장하고 자동 갱신 시작')))
+old_digest = wait_for(credential_digest)
+assert 'versionCode=5 ' in adb('shell', 'dumpsys', 'package', PACKAGE)
+
+assert adb('install', '-r', 'v6-apk/BTC-Margin-Widget-v6-1x1.apk') == 'Success'
+assert 'versionCode=6 ' in adb('shell', 'dumpsys', 'package', PACKAGE)
+assert credential_digest() == old_digest
+start_settings()
+wait_for(lambda: find_text(KEY))
+tap(wait_for(lambda: find_text('30초')))
+intervals = {'5초', '10초', '30초', '1분', '5분'}
+assert intervals.issubset({node.get('text') for node in ui().iter('node')})
+tap(wait_for(lambda: find_text('5초')))
+wait_for(lambda: find_text('5초'))
+adb('shell', 'am', 'force-stop', PACKAGE)
+start_settings()
+wait_for(lambda: find_text('5초'))
+wait_for(lambda: find_text(KEY))
+tap(wait_for(lambda: find_text('저장하고 자동 갱신 시작')))
+wait_for(lambda: '화면 켜짐: 5초마다 · 화면 꺼짐: 중지' in adb('shell', 'dumpsys', 'notification', '--noredact'))
+print('v5 → v6 upgrade, encrypted credentials, all interval options, 5-second persistence and notification verified.')
