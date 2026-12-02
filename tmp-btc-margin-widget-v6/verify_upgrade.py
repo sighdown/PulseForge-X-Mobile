@@ -58,11 +58,12 @@ def credential_digest():
 
 
 assert hashlib.sha256(Path('v5-apk/BTC-Margin-Widget-v5-1x1.apk').read_bytes()).hexdigest() == 'af5194ab365df2d507c5ce26dff19eba002c0ac183c66dd097f76004572a9658'
+assert hashlib.sha256(Path('v6-apk/BTC-Margin-Widget-v6-1x1.apk').read_bytes()).hexdigest() == 'cbb9560dff6cc7dba23fbb7cdab8adcd9f4229893e651a4469ad336a0a0daa8b'
 adb('root')
 adb('wait-for-device')
 adb('shell', 'svc', 'wifi', 'disable')
 adb('shell', 'svc', 'data', 'disable')
-assert adb('install', 'v5-apk/BTC-Margin-Widget-v5-1x1.apk') == 'Success'
+assert adb('install', 'v5-apk/BTC-Margin-Widget-v5-1x1.apk').splitlines()[-1] == 'Success'
 adb('shell', 'pm', 'grant', PACKAGE, 'android.permission.POST_NOTIFICATIONS')
 start_settings()
 tap(wait_for(lambda: fields())[0])
@@ -71,11 +72,13 @@ tap(wait_for(lambda: fields())[1])
 adb('shell', 'input', 'text', SECRET)
 tap(wait_for(lambda: find_text('저장하고 자동 갱신 시작')))
 old_digest = wait_for(credential_digest)
+print('v5 installed and encrypted test credentials saved.', flush=True)
 assert 'versionCode=5 ' in adb('shell', 'dumpsys', 'package', PACKAGE)
 
-assert adb('install', '-r', 'v6-apk/BTC-Margin-Widget-v6-1x1.apk') == 'Success'
+assert adb('install', '-r', 'v6-apk/BTC-Margin-Widget-v6-1x1.apk').splitlines()[-1] == 'Success'
 assert 'versionCode=6 ' in adb('shell', 'dumpsys', 'package', PACKAGE)
 assert credential_digest() == old_digest
+print('v6 installed over v5 and encrypted settings retained.', flush=True)
 start_settings()
 wait_for(lambda: find_text(KEY))
 tap(wait_for(lambda: find_text('30초')))
