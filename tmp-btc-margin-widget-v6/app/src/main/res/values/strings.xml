@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">BTC Margin Widget</string>
+    <string name="widget_description">BTCUSDT Perp + USDⓈ-M Margin Balance</string>
+</resources>

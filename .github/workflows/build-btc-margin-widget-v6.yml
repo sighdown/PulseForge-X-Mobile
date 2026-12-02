@@ -1,0 +1,52 @@
+name: Build BTC Margin Widget v6 APK
+
+on:
+  push:
+    branches: [build-btc-margin-widget-v6-20261202]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.6.0'
+      - name: Install Android SDK 36
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Build widget
+        working-directory: tmp-btc-margin-widget-v6
+        run: gradle --no-daemon :app:assembleRelease
+      - name: Sign and verify widget APK
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -eu
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          keystore="$(mktemp)"
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$SIGNING_KEY_BASE64" | base64 --decode > "$keystore"
+          mkdir -p apk-output
+          "$tools/zipalign" -f -p 4 \
+            tmp-btc-margin-widget-v6/app/build/outputs/apk/release/app-release-unsigned.apk \
+            "$RUNNER_TEMP/widget-aligned.apk"
+          apk=apk-output/BTC-Margin-Widget-v6-1x1.apk
+          "$tools/apksigner" sign --ks "$keystore" --ks-key-alias pulseforge \
+            --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --out "$apk" "$RUNNER_TEMP/widget-aligned.apk"
+          "$tools/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/widget-signature.txt"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 331002c4747e8cbb4cbe254f7476377eb1c7299851f781948dbbfdea9847d602' "$RUNNER_TEMP/widget-signature.txt"
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/widget-badging.txt"
+          grep -F "package: name='com.lactoone.marginwidget' versionCode='6' versionName='6.0'" "$RUNNER_TEMP/widget-badging.txt"
+          if grep -F "android.permission.WAKE_LOCK" "$RUNNER_TEMP/widget-badging.txt"; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BTC-Margin-Widget-v6-1x1-Signed-APK
+          path: apk-output/BTC-Margin-Widget-v6-1x1.apk

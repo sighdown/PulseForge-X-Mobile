@@ -1,0 +1,5 @@
+<resources>
+    <color name="widget_black">#000000</color>
+    <color name="widget_yellow">#FFD400</color>
+    <color name="white">#FFFFFF</color>
+</resources>
