@@ -107,6 +107,7 @@ public final class TradeResetVerification extends Instrumentation {
             long deadline=SystemClock.elapsedRealtime()+10000;
             while(count(db,"trade_records")!=0&&SystemClock.elapsedRealtime()<deadline) SystemClock.sleep(100);
             verifyCounts(db,0,0);
+            awaitNode("표시 0건");
             check(app.getSharedPreferences("ui_state",0).getString("HIST_SYMBOL_SEARCH","").equals("ONEUSDT"),"history filter retained");
             check(count(db,"alerts")==3 && count(db,"drop_signals")==2,"original alert history");
             check(db.alertByAlertNo(101)!=null && db.dropByAlertNo(103)!=null,"global alert numbers");
@@ -176,6 +177,7 @@ public final class TradeResetVerification extends Instrumentation {
         AccessibilityNodeInfo node=awaitNode(text);
         while(node!=null&&!node.isClickable())node=node.getParent();
         check(node!=null&&node.performAction(AccessibilityNodeInfo.ACTION_CLICK),"click "+text);
+        waitForIdleSync();
     }
 
     private AccessibilityNodeInfo awaitNode(String text){
