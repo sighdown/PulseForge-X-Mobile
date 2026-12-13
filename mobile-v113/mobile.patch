@@ -1,0 +1,183 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -1,7 +1,7 @@
+ plugins { id 'com.android.application' }
+ 
+ android { namespace 'com.pulseforge.xmobile'; compileSdk 35
+-    defaultConfig { applicationId 'com.pulseforge.xmobile'; minSdk 26; targetSdk 35; versionCode 56; versionName '0.11.2-v11.2-mainpc-cutover' }
++    defaultConfig { applicationId 'com.pulseforge.xmobile'; minSdk 26; targetSdk 35; versionCode 57; versionName '11.3' }
+ }
+ 
+ dependencies { implementation 'androidx.core:core:1.13.1' }
+--- a/app/src/main/java/com/pulseforge/xmobile/AlertHistoryActivity.java
++++ b/app/src/main/java/com/pulseforge/xmobile/AlertHistoryActivity.java
+@@ -22,6 +22,8 @@
+  EditText searchSymbol;
+  ExecutorService work=Executors.newSingleThreadExecutor();
+  boolean evaluating=false,preserveClickedAnchor=false;
++ boolean resettingTrades=false;
++ Button resetAllTrades;
+  final HistoryRequestGate historyGate=new HistoryRequestGate();
+  SharedPreferences ui;
+  PulseDb db;
+@@ -35,6 +37,8 @@
+  public void onCreate(Bundle b){
+   super.onCreate(b);setContentView(R.layout.activity_alert_history);
+   findViewById(R.id.back).setOnClickListener(v->finish());
++  resetAllTrades=findViewById(R.id.resetAllTrades);
++  resetAllTrades.setOnClickListener(v->requestTradeReset());
+   list=findViewById(R.id.list);modeSurge=findViewById(R.id.historyModeSurge);modeDrop=findViewById(R.id.historyModeDrop);statsBtn=findViewById(R.id.statsBtn);count=findViewById(R.id.count);
+   historyTitle=findViewById(R.id.historyTitle);historyFilterToggle=findViewById(R.id.historyFilterToggle);historyFilterSummary=findViewById(R.id.historyFilterSummary);
+   View filters=getLayoutInflater().inflate(R.layout.dialog_history_filters,null);
+@@ -155,7 +159,59 @@
+   }
+  }
+ 
+- void render(){if(list==null||isFinishing()||isDestroyed()||work.isShutdown())return;updateFilterSummary();historyStageCounts.setVisibility(View.GONE);if(engineMode()==1)renderDrop();else renderSurge();}
++ void requestTradeReset(){
++  resetAllTrades.setEnabled(false);
++  work.execute(()->{
++   PulseDb.TradeResetSummary summary=null;
++   try{summary=db.tradeResetSummary();}catch(android.database.sqlite.SQLiteException e){
++    android.util.Log.e("PulseForge", "Unable to count trade records",e);
++   }
++   PulseDb.TradeResetSummary result=summary;
++   runOnUiThread(()->{
++    if(isFinishing()||isDestroyed())return;
++    resetAllTrades.setEnabled(true);
++    if(result==null){Toast.makeText(this,"실제매매 기록을 불러오지 못했습니다.",Toast.LENGTH_LONG).show();return;}
++    if(result.total==0&&result.outcomes==0){Toast.makeText(this,"초기화할 실제매매 기록이 없습니다.",Toast.LENGTH_SHORT).show();return;}
++    String message=String.format(Locale.KOREA,
++      "실제매매 %d건(보유 중 %d건, 종료 %d건)과 관련 사후 통계를 삭제합니다.\n\n"+
++      "이 기기에 저장된 LONG·SHORT 전체 기록에 적용합니다. 현재 필터와 조회 기간은 적용되지 않습니다.\n\n"+
++      "바이낸스 포지션·주문·거래 내역은 그대로 유지됩니다. 삭제한 기록은 되돌릴 수 없습니다.",
++      result.total,result.total-result.closed,result.closed);
++    new AlertDialog.Builder(this,android.R.style.Theme_Material_Dialog_Alert)
++      .setTitle("실제매매 기록 전체 초기화").setMessage(message)
++      .setNegativeButton("취소",null).setPositiveButton("전체 삭제",(d,w)->resetTradeHistory(result)).show();
++   });
++  });
++ }
++
++ void resetTradeHistory(PulseDb.TradeResetSummary expected){
++  resettingTrades=true;
++  resetAllTrades.setEnabled(false);
++  historyGate.begin();
++  list.setEnabled(false);
++  Context app=getApplicationContext();
++  new Thread(()->{
++   int deleted;
++   try(PulseDb resetDb=new PulseDb(app)){
++    deleted=resetDb.resetTradeHistory(expected);
++   }catch(android.database.sqlite.SQLiteException e){
++    android.util.Log.e("PulseForge","Unable to reset trade records",e);
++    deleted=-2;
++   }
++   int result=deleted;
++   runOnUiThread(()->{
++    if(isFinishing()||isDestroyed())return;
++    resettingTrades=false;
++    resetAllTrades.setEnabled(true);
++    render();
++    if(result==-1){requestTradeReset();return;}
++    String status=result>=0?"실제매매 기록 "+result+"건과 관련 통계를 초기화했습니다.":"실제매매 기록을 초기화하지 못했습니다.";
++    Toast.makeText(this,status,Toast.LENGTH_LONG).show();
++   });
++  },"pfx-trade-reset").start();
++ }
++
++ void render(){if(list==null||isFinishing()||isDestroyed()||work.isShutdown()||resettingTrades)return;resetAllTrades.setVisibility((engineMode()==1?dropViewMode():viewMode())==4?View.VISIBLE:View.GONE);updateFilterSummary();historyStageCounts.setVisibility(View.GONE);if(engineMode()==1)renderDrop();else renderSurge();}
+  void renderSurge(){
+   boolean e=pref("HIST_EARLY",true),a=pref("HIST_ALERT",true),h=pref("HIST_HOT",true),p=pref("HIST_PRIME",true),pp=pref("HIST_PRIME_PLUS",p);int mode=viewMode();String q=searchSymbol==null?"":searchSymbol.getText().toString().trim();Long alertNo=alertNoQuery(q);
+   final int request=historyGate.begin(),limit=historyLimit(),minimum=historyMinLeverage();
+--- a/app/src/main/java/com/pulseforge/xmobile/PulseDb.java
++++ b/app/src/main/java/com/pulseforge/xmobile/PulseDb.java
+@@ -182,6 +182,60 @@
+  public void setUserRating(long alertId,int rating){SQLiteDatabase d=getWritableDatabase();if(rating==0){d.delete("alert_feedback","alert_id=?",new String[]{String.valueOf(alertId)});return;}if(rating!=1&&rating!=-1)return;ContentValues v=new ContentValues();v.put("alert_id",alertId);v.put("rating",rating);v.put("rated_ts",System.currentTimeMillis()/1000);d.insertWithOnConflict("alert_feedback",null,v,SQLiteDatabase.CONFLICT_REPLACE);}
+  public int userRating(long alertId){Cursor c=getReadableDatabase().rawQuery("SELECT rating FROM alert_feedback WHERE alert_id=?",new String[]{String.valueOf(alertId)});int v=c.moveToFirst()?c.getInt(0):0;c.close();return v;}
+ 
++ static final class TradeResetSummary {
++  final int total,closed,outcomes;
++  TradeResetSummary(int total,int closed,int outcomes){this.total=total;this.closed=closed;this.outcomes=outcomes;}
++ }
++ TradeResetSummary tradeResetSummary(){return tradeResetSummary(getReadableDatabase());}
++ private TradeResetSummary tradeResetSummary(SQLiteDatabase d){
++  String sql="SELECT COUNT(*), COUNT(CASE WHEN buy_price>0 AND sell_price>0 AND sell_ts>0 THEN 1 END), "
++    +"(SELECT COUNT(*) FROM trade_outcomes)+(SELECT COUNT(*) FROM drop_trade_outcomes) "
++    +"FROM (SELECT buy_price,sell_price,sell_ts FROM trade_records UNION ALL "
++    +"SELECT buy_price,sell_price,sell_ts FROM drop_trade_records)";
++  try(Cursor c=d.rawQuery(sql,null)){
++   c.moveToFirst();
++   return new TradeResetSummary(c.getInt(0),c.getInt(1),c.getInt(2));
++  }
++ }
++ int resetTradeHistory(TradeResetSummary expected){
++  SQLiteDatabase d=getWritableDatabase();
++  d.beginTransaction();
++  try{
++   TradeResetSummary current=tradeResetSummary(d);
++   if(current.total!=expected.total||current.closed!=expected.closed)return -1;
++   d.delete("trade_outcomes",null,null);
++   d.delete("drop_trade_outcomes",null,null);
++   int deleted=d.delete("trade_records",null,null)+d.delete("drop_trade_records",null,null);
++   d.setTransactionSuccessful();
++   return deleted;
++  }finally{d.endTransaction();}
++ }
++
++ // Recheck the source trade atomically with the insert, since reset can run during the scan lookup.
++ private boolean insertTradeOutcome(SQLiteDatabase d,boolean drop,ContentValues v,String symbol,String side,double exit,long exitTs){
++  String trades=drop?"drop_trade_records":"trade_records";
++  String outcomes=drop?"drop_trade_outcomes":"trade_outcomes";
++  String fk=drop?"signal_id":"alert_id";
++  String sql="INSERT OR IGNORE INTO "+outcomes+"("+fk+",horizon_min,evaluated_ts,end_price,return_pct,max_favorable_pct,max_adverse_pct) "
++    +"SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM "+trades+" WHERE "+fk+"=? AND symbol=? AND side=? AND sell_price=? AND sell_ts=?)";
++  try(SQLiteStatement insert=d.compileStatement(sql)){
++   long refId=v.getAsLong(fk);
++   insert.bindLong(1,refId);
++   insert.bindLong(2,v.getAsLong("horizon_min"));
++   insert.bindLong(3,v.getAsLong("evaluated_ts"));
++   insert.bindDouble(4,v.getAsDouble("end_price"));
++   insert.bindDouble(5,v.getAsDouble("return_pct"));
++   insert.bindDouble(6,v.getAsDouble("max_favorable_pct"));
++   insert.bindDouble(7,v.getAsDouble("max_adverse_pct"));
++   insert.bindLong(8,refId);
++   insert.bindString(9,symbol);
++   insert.bindString(10,side);
++   insert.bindDouble(11,exit);
++   insert.bindLong(12,exitTs);
++   return insert.executeInsert()!=-1;
++  }
++ }
++
+  public static class TradeRow{
+   public long alertId,buyTs,sellTs;public String symbol,side;public double buyPrice,sellPrice;public Double holdMfe,holdMae;public int leverage; // 0: legacy/unknown
+   TradeRow(Cursor c){int i=0;alertId=c.getLong(i++);symbol=c.getString(i++);side=c.getString(i++);leverage=c.isNull(i)?0:c.getInt(i);i++;buyPrice=c.getDouble(i++);buyTs=c.getLong(i++);sellPrice=c.isNull(i)?0:c.getDouble(i);i++;sellTs=c.isNull(i)?0:c.getLong(i);i++;holdMfe=c.isNull(i)?null:c.getDouble(i);i++;holdMae=c.isNull(i)?null:c.getDouble(i);}
+@@ -196,7 +250,7 @@
+  public void deleteTrade(long alertId){SQLiteDatabase d=getWritableDatabase();d.delete("trade_outcomes","alert_id=?",new String[]{String.valueOf(alertId)});d.delete("trade_records","alert_id=?",new String[]{String.valueOf(alertId)});}
+  public static class TradeOutcome{public int horizon;public long evaluatedTs;public double endPrice,ret,maxFav,maxAdv;TradeOutcome(Cursor c){horizon=c.getInt(0);evaluatedTs=c.getLong(1);endPrice=c.getDouble(2);ret=c.getDouble(3);maxFav=c.getDouble(4);maxAdv=c.getDouble(5);}}
+  public Map<Integer,TradeOutcome> tradeOutcomes(long alertId){HashMap<Integer,TradeOutcome> m=new HashMap<>();Cursor c=getReadableDatabase().rawQuery("SELECT horizon_min,evaluated_ts,end_price,return_pct,max_favorable_pct,max_adverse_pct FROM trade_outcomes WHERE alert_id=?",new String[]{String.valueOf(alertId)});while(c.moveToNext()){TradeOutcome o=new TradeOutcome(c);m.put(o.horizon,o);}c.close();return m;}
+- public int evaluatePendingTrades(long nowS){int done=0;int[] hs={15,30,60,120,240};SQLiteDatabase d=getWritableDatabase();Cursor q=d.rawQuery("SELECT alert_id,symbol,side,sell_price,sell_ts FROM trade_records WHERE sell_price IS NOT NULL AND sell_ts IS NOT NULL AND sell_ts>=?",new String[]{String.valueOf(nowS-12L*3600)});ArrayList<Object[]> all=new ArrayList<>();while(q.moveToNext())all.add(new Object[]{q.getLong(0),q.getString(1),q.getString(2),q.getDouble(3),q.getLong(4)});q.close();for(Object[] a:all){long id=(Long)a[0],sts=(Long)a[4];String sym=(String)a[1],side=(String)a[2];double exit=(Double)a[3],dir="SHORT".equals(side)?-1:1;if(exit<=0)continue;for(int h:hs){long target=sts+h*60L;if(nowS<target)continue;Cursor ex=d.rawQuery("SELECT 1 FROM trade_outcomes WHERE alert_id=? AND horizon_min=?",new String[]{String.valueOf(id),String.valueOf(h)});boolean exists=ex.moveToFirst();ex.close();if(exists)continue;Cursor e=d.rawQuery("SELECT price FROM scans WHERE symbol=? AND ts BETWEEN ? AND ? ORDER BY ABS(ts-?) ASC LIMIT 1",new String[]{sym,String.valueOf(target-180),String.valueOf(target+600),String.valueOf(target)});if(!e.moveToFirst()){e.close();continue;}double end=e.getDouble(0);e.close();double best=dir*(end/exit-1)*100,worst=best;Cursor path=d.rawQuery("SELECT price FROM scans WHERE symbol=? AND ts BETWEEN ? AND ? ORDER BY ts ASC",new String[]{sym,String.valueOf(sts),String.valueOf(target+120)});while(path.moveToNext()){double rr=dir*(path.getDouble(0)/exit-1)*100;best=Math.max(best,rr);worst=Math.min(worst,rr);}path.close();ContentValues v=new ContentValues();v.put("alert_id",id);v.put("horizon_min",h);v.put("evaluated_ts",nowS);v.put("end_price",end);v.put("return_pct",dir*(end/exit-1)*100);v.put("max_favorable_pct",best);v.put("max_adverse_pct",worst);if(d.insertWithOnConflict("trade_outcomes",null,v,SQLiteDatabase.CONFLICT_IGNORE)!=-1)done++;}}return done;}
++ public int evaluatePendingTrades(long nowS){int done=0;int[] hs={15,30,60,120,240};SQLiteDatabase d=getWritableDatabase();Cursor q=d.rawQuery("SELECT alert_id,symbol,side,sell_price,sell_ts FROM trade_records WHERE sell_price IS NOT NULL AND sell_ts IS NOT NULL AND sell_ts>=?",new String[]{String.valueOf(nowS-12L*3600)});ArrayList<Object[]> all=new ArrayList<>();while(q.moveToNext())all.add(new Object[]{q.getLong(0),q.getString(1),q.getString(2),q.getDouble(3),q.getLong(4)});q.close();for(Object[] a:all){long id=(Long)a[0],sts=(Long)a[4];String sym=(String)a[1],side=(String)a[2];double exit=(Double)a[3],dir="SHORT".equals(side)?-1:1;if(exit<=0)continue;for(int h:hs){long target=sts+h*60L;if(nowS<target)continue;Cursor ex=d.rawQuery("SELECT 1 FROM trade_outcomes WHERE alert_id=? AND horizon_min=?",new String[]{String.valueOf(id),String.valueOf(h)});boolean exists=ex.moveToFirst();ex.close();if(exists)continue;Cursor e=d.rawQuery("SELECT price FROM scans WHERE symbol=? AND ts BETWEEN ? AND ? ORDER BY ABS(ts-?) ASC LIMIT 1",new String[]{sym,String.valueOf(target-180),String.valueOf(target+600),String.valueOf(target)});if(!e.moveToFirst()){e.close();continue;}double end=e.getDouble(0);e.close();double best=dir*(end/exit-1)*100,worst=best;Cursor path=d.rawQuery("SELECT price FROM scans WHERE symbol=? AND ts BETWEEN ? AND ? ORDER BY ts ASC",new String[]{sym,String.valueOf(sts),String.valueOf(target+120)});while(path.moveToNext()){double rr=dir*(path.getDouble(0)/exit-1)*100;best=Math.max(best,rr);worst=Math.min(worst,rr);}path.close();ContentValues v=new ContentValues();v.put("alert_id",id);v.put("horizon_min",h);v.put("evaluated_ts",nowS);v.put("end_price",end);v.put("return_pct",dir*(end/exit-1)*100);v.put("max_favorable_pct",best);v.put("max_adverse_pct",worst);if(insertTradeOutcome(d,false,v,sym,side,exit,sts))done++;}}return done;}
+ 
+  public static class Outcome{public int horizon;public long evaluatedTs;public double endPrice,ret,maxUp,maxDown;public boolean hit3,hit5,hit8,hitMinus3;public Double timeTo3,timeTo5,timeTo8;Outcome(Cursor c){horizon=c.getInt(0);evaluatedTs=c.getLong(1);endPrice=c.getDouble(2);ret=c.getDouble(3);maxUp=c.getDouble(4);maxDown=c.getDouble(5);hit3=c.getInt(6)!=0;hit5=c.getInt(7)!=0;hit8=c.getInt(8)!=0;hitMinus3=c.getInt(9)!=0;timeTo3=c.isNull(10)?null:c.getDouble(10);timeTo5=c.isNull(11)?null:c.getDouble(11);timeTo8=c.isNull(12)?null:c.getDouble(12);}}
+  public Map<Integer,Outcome> outcomes(long alertId){HashMap<Integer,Outcome> m=new HashMap<>();Cursor c=getReadableDatabase().rawQuery("SELECT horizon_min,evaluated_ts,end_price,return_pct,max_up_pct,max_down_pct,hit3,hit5,hit8,hit_minus3,time_to_3_min,time_to_5_min,time_to_8_min FROM alert_outcomes WHERE alert_id=?",new String[]{String.valueOf(alertId)});while(c.moveToNext()){Outcome o=new Outcome(c);m.put(o.horizon,o);}c.close();return m;}
+@@ -260,7 +314,7 @@
+  public void saveDropTrade(long signalId,String symbol,String side,int leverage,double buyPrice,long buyTs,Double sellPrice,Long sellTs){if(signalId<=0||symbol==null||buyPrice<=0||buyTs<=0)return;if(!LeverageOptions.isValid(leverage))throw new IllegalArgumentException("Invalid trade leverage");String sd="SHORT".equalsIgnoreCase(side)?"SHORT":"LONG";Double[] hm=calcHoldStats(symbol,sd,buyPrice,buyTs,sellPrice,sellTs);long now=System.currentTimeMillis()/1000;ContentValues v=new ContentValues();v.put("signal_id",signalId);v.put("symbol",symbol);v.put("side",sd);v.put("leverage",leverage);v.put("buy_price",buyPrice);v.put("buy_ts",buyTs);if(sellPrice!=null&&sellPrice>0)v.put("sell_price",sellPrice);else v.putNull("sell_price");if(sellTs!=null&&sellTs>0)v.put("sell_ts",sellTs);else v.putNull("sell_ts");if(hm[0]!=null)v.put("hold_mfe_pct",hm[0]);else v.putNull("hold_mfe_pct");if(hm[1]!=null)v.put("hold_mae_pct",hm[1]);else v.putNull("hold_mae_pct");TradeRow old=dropTrade(signalId);v.put("created_ts",old==null?now:Math.min(now,old.buyTs>0?old.buyTs:now));v.put("updated_ts",now);getWritableDatabase().insertWithOnConflict("drop_trade_records",null,v,SQLiteDatabase.CONFLICT_REPLACE);getWritableDatabase().delete("drop_trade_outcomes","signal_id=?",new String[]{String.valueOf(signalId)});}
+  public void deleteDropTrade(long signalId){SQLiteDatabase d=getWritableDatabase();d.delete("drop_trade_outcomes","signal_id=?",new String[]{String.valueOf(signalId)});d.delete("drop_trade_records","signal_id=?",new String[]{String.valueOf(signalId)});}
+  public Map<Integer,TradeOutcome> dropTradeOutcomes(long signalId){HashMap<Integer,TradeOutcome> m=new HashMap<>();Cursor c=getReadableDatabase().rawQuery("SELECT horizon_min,evaluated_ts,end_price,return_pct,max_favorable_pct,max_adverse_pct FROM drop_trade_outcomes WHERE signal_id=?",new String[]{String.valueOf(signalId)});while(c.moveToNext()){TradeOutcome o=new TradeOutcome(c);m.put(o.horizon,o);}c.close();return m;}
+- public int evaluatePendingDropTrades(long nowS){int done=0;int[] hs={15,30,60,120,240};SQLiteDatabase d=getWritableDatabase();Cursor q=d.rawQuery("SELECT signal_id,symbol,side,sell_price,sell_ts FROM drop_trade_records WHERE sell_price IS NOT NULL AND sell_ts IS NOT NULL AND sell_ts>=?",new String[]{String.valueOf(nowS-12L*3600)});ArrayList<Object[]> all=new ArrayList<>();while(q.moveToNext())all.add(new Object[]{q.getLong(0),q.getString(1),q.getString(2),q.getDouble(3),q.getLong(4)});q.close();for(Object[] a:all){long id=(Long)a[0],sts=(Long)a[4];String sym=(String)a[1],side=(String)a[2];double exit=(Double)a[3],dir="SHORT".equals(side)?-1:1;if(exit<=0)continue;for(int h:hs){long target=sts+h*60L;if(nowS<target)continue;Cursor ex=d.rawQuery("SELECT 1 FROM drop_trade_outcomes WHERE signal_id=? AND horizon_min=?",new String[]{String.valueOf(id),String.valueOf(h)});boolean exists=ex.moveToFirst();ex.close();if(exists)continue;Cursor e=d.rawQuery("SELECT price FROM scans WHERE symbol=? AND ts BETWEEN ? AND ? ORDER BY ABS(ts-?) ASC LIMIT 1",new String[]{sym,String.valueOf(target-180),String.valueOf(target+600),String.valueOf(target)});if(!e.moveToFirst()){e.close();continue;}double end=e.getDouble(0);e.close();double best=dir*(end/exit-1)*100,worst=best;Cursor path=d.rawQuery("SELECT price FROM scans WHERE symbol=? AND ts BETWEEN ? AND ? ORDER BY ts ASC",new String[]{sym,String.valueOf(sts),String.valueOf(target+120)});while(path.moveToNext()){double rr=dir*(path.getDouble(0)/exit-1)*100;best=Math.max(best,rr);worst=Math.min(worst,rr);}path.close();ContentValues v=new ContentValues();v.put("signal_id",id);v.put("horizon_min",h);v.put("evaluated_ts",nowS);v.put("end_price",end);v.put("return_pct",dir*(end/exit-1)*100);v.put("max_favorable_pct",best);v.put("max_adverse_pct",worst);if(d.insertWithOnConflict("drop_trade_outcomes",null,v,SQLiteDatabase.CONFLICT_IGNORE)!=-1)done++;}}return done;}
++ public int evaluatePendingDropTrades(long nowS){int done=0;int[] hs={15,30,60,120,240};SQLiteDatabase d=getWritableDatabase();Cursor q=d.rawQuery("SELECT signal_id,symbol,side,sell_price,sell_ts FROM drop_trade_records WHERE sell_price IS NOT NULL AND sell_ts IS NOT NULL AND sell_ts>=?",new String[]{String.valueOf(nowS-12L*3600)});ArrayList<Object[]> all=new ArrayList<>();while(q.moveToNext())all.add(new Object[]{q.getLong(0),q.getString(1),q.getString(2),q.getDouble(3),q.getLong(4)});q.close();for(Object[] a:all){long id=(Long)a[0],sts=(Long)a[4];String sym=(String)a[1],side=(String)a[2];double exit=(Double)a[3],dir="SHORT".equals(side)?-1:1;if(exit<=0)continue;for(int h:hs){long target=sts+h*60L;if(nowS<target)continue;Cursor ex=d.rawQuery("SELECT 1 FROM drop_trade_outcomes WHERE signal_id=? AND horizon_min=?",new String[]{String.valueOf(id),String.valueOf(h)});boolean exists=ex.moveToFirst();ex.close();if(exists)continue;Cursor e=d.rawQuery("SELECT price FROM scans WHERE symbol=? AND ts BETWEEN ? AND ? ORDER BY ABS(ts-?) ASC LIMIT 1",new String[]{sym,String.valueOf(target-180),String.valueOf(target+600),String.valueOf(target)});if(!e.moveToFirst()){e.close();continue;}double end=e.getDouble(0);e.close();double best=dir*(end/exit-1)*100,worst=best;Cursor path=d.rawQuery("SELECT price FROM scans WHERE symbol=? AND ts BETWEEN ? AND ? ORDER BY ts ASC",new String[]{sym,String.valueOf(sts),String.valueOf(target+120)});while(path.moveToNext()){double rr=dir*(path.getDouble(0)/exit-1)*100;best=Math.max(best,rr);worst=Math.min(worst,rr);}path.close();ContentValues v=new ContentValues();v.put("signal_id",id);v.put("horizon_min",h);v.put("evaluated_ts",nowS);v.put("end_price",end);v.put("return_pct",dir*(end/exit-1)*100);v.put("max_favorable_pct",best);v.put("max_adverse_pct",worst);if(insertTradeOutcome(d,true,v,sym,side,exit,sts))done++;}}return done;}
+ 
+  public static class DropOutcome{
+   public int horizon;public long evaluatedTs;public double endPrice,ret,maxUp,maxDown;public boolean hit2,hit3,hit5,hit8;public Double time2,time3,time5,time8;
+--- a/app/src/main/res/layout/activity_alert_history.xml
++++ b/app/src/main/res/layout/activity_alert_history.xml
+@@ -15,6 +15,7 @@
+   <TextView android:id="@+id/historyFilterSummary" android:text="단계 전체 · 전체 배수 · 전체 · 일반 알림" android:textColor="#B9CFE9" android:textSize="13sp" android:singleLine="true" android:ellipsize="end" android:gravity="center_vertical" android:minHeight="48dp" android:paddingLeft="4dp" android:paddingRight="4dp" android:background="?android:attr/selectableItemBackground" android:focusable="true" android:clickable="true" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"/>
+   <Button android:id="@+id/historyFilterToggle" android:text="필터·검색 ▾" android:contentDescription="이력 필터와 검색 열기" android:textSize="13sp" android:layout_width="100dp" android:layout_height="48dp" android:minWidth="0dp" android:paddingLeft="4dp" android:paddingRight="4dp"/>
+  </LinearLayout>
++ <Button android:id="@+id/resetAllTrades" android:text="실제매매 기록 전체 초기화" android:textColor="#FFB3BD" android:backgroundTint="#4E2835" android:visibility="gone" android:layout_width="match_parent" android:layout_height="48dp"/>
+  <TextView android:id="@+id/count" android:text="표시 0건" android:textColor="#9CC3FF" android:textSize="12sp" android:layout_width="match_parent" android:layout_height="wrap_content" android:paddingLeft="4dp" android:layout_marginTop="2dp" android:layout_marginBottom="6dp"/>
+  <ListView android:id="@+id/list" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:divider="#263448" android:dividerHeight="1dp" android:background="#111D2E"/>
+ </LinearLayout>
