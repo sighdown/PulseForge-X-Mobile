@@ -1,0 +1,97 @@
+name: Build and verify PulseForge X Mobile V11.4
+
+on:
+  push:
+    branches: [codex/v114-watch-recovery]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Install Android build SDK
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses >/dev/null || true
+          "$sdkmanager" 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Prepare V11.4 from the exact V11.2 cutover source
+        run: |
+          unzip -q PulseForge-X-Mobile-V112-Cutover-GitHubReady.zip -d extracted
+          project=extracted/PulseForge-X-Mobile
+          patch --batch -d "$project" -p1 < mobile-v113/mobile.patch
+          unzip -oq mobile-v114/changes.zip -d "$project"
+          mkdir -p "$project/app/src/androidTest/java/com/pulseforge/xmobile"
+          cp mobile-v114/WatchVerification.java "$project/app/src/androidTest/java/com/pulseforge/xmobile/"
+          printf '\nandroid.defaultConfig.testInstrumentationRunner = "com.pulseforge.xmobile.WatchVerification"\n' >> "$project/app/build.gradle"
+      - name: Build application and verification runner
+        working-directory: extracted/PulseForge-X-Mobile
+        run: gradle --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Download existing signed V11.3 APK
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49089599421
+          name: PulseForge-X-Mobile-V11.3-Signed-APK
+          path: v113-apk
+      - name: Sign and verify same package and certificate as V11.3
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME/build-tools/35.0.0"
+          staging="$RUNNER_TEMP/pfx-signing"
+          mkdir -m 700 "$staging"
+          trap 'rm -rf "$staging"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$staging/pulseforge-release.jks"
+          mkdir -p signed verification
+          sign() {
+            "$sdk/zipalign" -f -p 4 "$1" "$staging/aligned.apk"
+            "$sdk/apksigner" sign --ks "$staging/pulseforge-release.jks" --ks-key-alias pulseforge \
+              --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$2" "$staging/aligned.apk"
+            "$sdk/zipalign" -c 4 "$2"
+          }
+          outputs=extracted/PulseForge-X-Mobile/app/build/outputs/apk
+          apk=signed/PulseForge-X-Mobile-V11.4.apk
+          sign "$outputs/debug/app-debug.apk" "$apk"
+          sign "$outputs/androidTest/debug/app-debug-androidTest.apk" verification/WatchVerification.apk
+          "$sdk/apksigner" verify --verbose --print-certs v113-apk/PulseForge-X-Mobile-V11.3.apk > "$staging/old.txt"
+          "$sdk/apksigner" verify --verbose --print-certs "$apk" | tee "$staging/new.txt"
+          cmp <(grep 'certificate SHA-256 digest' "$staging/old.txt") <(grep 'certificate SHA-256 digest' "$staging/new.txt")
+          "$sdk/aapt" dump badging v113-apk/PulseForge-X-Mobile-V11.3.apk > "$staging/old-badging.txt"
+          "$sdk/aapt" dump badging "$apk" > "$staging/new-badging.txt"
+          grep -F "package: name='com.pulseforge.xmobile' versionCode='57'" "$staging/old-badging.txt"
+          grep -F "package: name='com.pulseforge.xmobile' versionCode='58' versionName='11.4'" "$staging/new-badging.txt"
+          sha256sum "$apk"
+      - name: Enable KVM for Android
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Test update, recovery and simulated Core state transitions
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: bash mobile-v114/verify.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: PulseForge-X-Mobile-V11.4-Signed-APK
+          path: signed/PulseForge-X-Mobile-V11.4.apk
+          if-no-files-found: ignore
